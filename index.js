@@ -1,166 +1,275 @@
-import express from 'express';
-import cors from 'cors';
-import QRCode from 'qrcode';
-import pino from 'pino';
-import makeWASocket, {
+const express = require('express');
+const cors = require('cors');
+const qrcode = require('qrcode');
+const pino = require('pino');
+const path = require('path');
+const fs = require('fs');
+const {
+  default: makeWASocket,
   useMultiFileAuthState,
-  DisconnectReason
-} from '@whiskeysockets/baileys';
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+} = require('@whiskeysockets/baileys');
 
 const app = express();
 app.use(cors());
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const API_SECRET = process.env.API_SECRET || 'nest_secret_2026';
+const API_SECRET = process.env.API_SECRET;
 const LOVABLE_WEBHOOK_URL = process.env.LOVABLE_WEBHOOK_URL;
 
-// Store active sessions and their settings in memory
 const sessions = new Map();
 
-// Authentication middleware
-const auth = (req, res, next) => {
-  const secret = req.headers['x-api-secret'];
-  if (secret !== API_SECRET) {
-    return res.status(401).json({ error: 'Unauthorized secret' });
+function verifySecret(req, res, next) {
+  const incoming = req.headers['x-api-secret'];
+  if (API_SECRET && incoming !== API_SECRET) {
+    return res.status(401).json({ error: 'Unauthorized: invalid x-api-secret' });
   }
   next();
-};
+}
 
-// 1. Start session (supports both QR code and Phone Pairing Code)
-app.post('/session/start', auth, async (req, res) => {
+const SESSIONS_DIR = path.join(__dirname, 'sessions');
+if (!fs.existsSync(SESSIONS_DIR)) {
+  fs.mkdirSync(SESSIONS_DIR, { recursive: true });
+}
+
+app.get('/', (req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'NEST WhatsApp Baileys Server',
+    webhookConfigured: Boolean(LOVABLE_WEBHOOK_URL),
+    activeSessions: sessions.size,
+  });
+});
+
+// Start WhatsApp session (supports QR code & Phone Pairing Code)
+app.post('/session/start', verifySecret, async (req, res) => {
   const { userId, phoneNumber, autoViewStatus, autoLikeStatus, statusLikeEmoji, autoCommentStatus, statusComments } = req.body;
   if (!userId) return res.status(400).json({ error: 'userId is required' });
 
-  // Store user settings
-  let sessionData = sessions.get(userId) || {};
-  sessionData.settings = { autoViewStatus, autoLikeStatus, statusLikeEmoji, autoCommentStatus, statusComments };
-  sessionData.connected = false;
-  sessionData.qrCode = null;
-  sessionData.pairingCode = null;
-  sessions.set(userId, sessionData);
+  let session = sessions.get(userId);
+  if (session && session.status === 'connected') {
+    return res.json({ status: 'connected', phoneNumber: session.phoneNumber });
+  }
+
+  const userSettings = {
+    userId,
+    isActive: true,
+    autoViewStatus: Boolean(autoViewStatus),
+    autoLikeStatus: Boolean(autoLikeStatus),
+    statusLikeEmoji: statusLikeEmoji || '💚',
+    autoCommentStatus: Boolean(autoCommentStatus),
+    statusComments: statusComments || '',
+  };
 
   try {
-    const { state, saveCreds } = await useMultiFileAuthState(`./sessions/${userId}`);
+    const userSessionDir = path.join(SESSIONS_DIR, userId);
+    const { state, saveCreds } = await useMultiFileAuthState(userSessionDir);
+    const { version } = await fetchLatestBaileysVersion();
+
     const sock = makeWASocket({
-      auth: state,
+      version,
       logger: pino({ level: 'silent' }),
-      printQRInTerminal: false
+      auth: state,
+      printQRInTerminal: false,
     });
 
-    sessionData.sock = sock;
+    session = {
+      sock,
+      status: 'starting',
+      qrCode: null,
+      pairingCode: null,
+      phoneNumber: null,
+      settings: userSettings,
+    };
+    sessions.set(userId, session);
+
     sock.ev.on('creds.update', saveCreds);
 
-    // If linking with phone number instead of QR code
+    let responded = false;
+
+    // Handle pairing code if phone number was supplied
     if (phoneNumber && !sock.authState.creds.registered) {
       setTimeout(async () => {
         try {
-          const cleanPhone = phoneNumber.replace(/[^0-9]/g, '');
-          const pairingCode = await sock.requestPairingCode(cleanPhone);
-          sessionData.pairingCode = pairingCode;
+          const cleanPhone = String(phoneNumber).replace(/[^0-9]/g, '');
+          const code = await sock.requestPairingCode(cleanPhone);
+          session.pairingCode = code;
+          session.status = 'pairing';
+          if (!responded) {
+            responded = true;
+            return res.json({ pairingCode: code, status: 'pairing' });
+          }
         } catch (err) {
-          console.error('Pairing code error:', err);
+          console.error('Pairing code error:', err.message);
         }
-      }, 3000);
+      }, 2500);
     }
 
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
-      if (qr) {
-        sessionData.qrCode = await QRCode.toDataURL(qr);
+      if (qr && !phoneNumber) {
+        try {
+          const qrDataUrl = await qrcode.toDataURL(qr);
+          session.qrCode = qrDataUrl;
+          session.status = 'qr';
+
+          if (!responded) {
+            responded = true;
+            return res.json({ qrCode: qrDataUrl, status: 'qr' });
+          }
+        } catch (err) {
+          console.error('QR generation error:', err);
+        }
       }
 
       if (connection === 'close') {
-        const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-        sessionData.connected = false;
-        if (shouldReconnect) {
-          // Reconnect logic
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        session.status = 'disconnected';
+
+        if (!shouldReconnect) {
+          sessions.delete(userId);
+          if (fs.existsSync(userSessionDir)) {
+            fs.rmSync(userSessionDir, { recursive: true, force: true });
+          }
         }
       } else if (connection === 'open') {
-        sessionData.connected = true;
-        sessionData.qrCode = null;
-        sessionData.pairingCode = null;
-        console.log(`WhatsApp connected for user: ${userId}`);
+        session.status = 'connected';
+        session.qrCode = null;
+        session.pairingCode = null;
+        const jid = sock.user?.id || '';
+        session.phoneNumber = jid.split(':')[0] || jid.split('@')[0];
+
+        if (!responded) {
+          responded = true;
+          return res.json({ status: 'connected', phoneNumber: session.phoneNumber });
+        }
       }
     });
 
-    // Inbound messages & Status handling
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    sock.ev.on('messages.upsert', async ({ messages: upsertMessages, type }) => {
       if (type !== 'notify') return;
-      for (const msg of messages) {
-        const chatId = msg.key.remoteJid;
+
+      for (const m of upsertMessages) {
+        if (!m.message) continue;
+        const remoteJid = m.key.remoteJid || '';
+        const isFromMe = m.key.fromMe;
 
         // Auto Status handler
-        if (chatId === 'status@broadcast') {
-          const s = sessionData.settings || {};
-          if (s.autoViewStatus) {
-            await sock.readMessages([msg.key]);
-          }
-          if (s.autoLikeStatus) {
-            await sock.sendMessage('status@broadcast', {
-              react: { text: s.statusLikeEmoji || '❤️', key: msg.key }
-            });
+        if (remoteJid === 'status@broadcast' && !isFromMe) {
+          const s = session.settings;
+          try {
+            if (s.autoViewStatus) await sock.readMessages([m.key]);
+            if (s.autoLikeStatus) {
+              await sock.sendMessage(remoteJid, {
+                react: { text: s.statusLikeEmoji || '💚', key: m.key },
+              });
+            }
+            if (s.autoCommentStatus && s.statusComments) {
+              const comments = s.statusComments.split(',').map((c) => c.trim()).filter(Boolean);
+              if (comments.length > 0) {
+                const comment = comments[Math.floor(Math.random() * comments.length)];
+                await sock.sendMessage(m.key.participant || remoteJid, { text: comment }, { quoted: m });
+              }
+            }
+          } catch (e) {
+            console.error('Status error:', e.message);
           }
           continue;
         }
 
-        // Forward chat messages to your Lovable app's AI webhook
-        if (!msg.key.fromMe && LOVABLE_WEBHOOK_URL) {
-          const text = msg.message?.conversation || msg.message?.extendedTextMessage?.text;
-          if (text) {
-            fetch(LOVABLE_WEBHOOK_URL, {
+        if (isFromMe || remoteJid.endsWith('@g.us')) continue;
+
+        const text =
+          m.message.conversation ||
+          m.message.extendedTextMessage?.text ||
+          m.message.imageMessage?.caption ||
+          '';
+
+        if (!text.trim()) continue;
+
+        const senderPhone = remoteJid.replace(/[^0-9]/g, '');
+
+        if (LOVABLE_WEBHOOK_URL) {
+          try {
+            const headers = { 'Content-Type': 'application/json' };
+            if (API_SECRET) headers['x-api-secret'] = API_SECRET;
+
+            await fetch(LOVABLE_WEBHOOK_URL, {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-api-secret': API_SECRET
-              },
+              headers,
               body: JSON.stringify({
                 userId,
-                chatId,
-                senderPhone: chatId.split('@')[0],
-                message: text
-              })
-            }).catch(console.error);
+                chatId: remoteJid,
+                senderPhone,
+                message: text,
+              }),
+            });
+          } catch (err) {
+            console.error('Webhook send error:', err.message);
           }
         }
       }
     });
 
-    res.json({ success: true, message: 'Session starting' });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
+    // Fallback response if connection events take more than 10 seconds
+    setTimeout(() => {
+      if (!responded) {
+        responded = true;
+        res.json({
+          status: session.status || 'starting',
+          qrCode: session.qrCode,
+          pairingCode: session.pairingCode,
+        });
+      }
+    }, 10000);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
-// 2. Poll session status
-app.get('/session/status/:userId', auth, (req, res) => {
+// Check session status (polls QR, pairing code, or connected state)
+app.get('/session/status/:userId', verifySecret, (req, res) => {
   const session = sessions.get(req.params.userId);
-  if (!session) return res.json({ connected: false });
+  if (!session) return res.json({ connected: false, status: 'disconnected' });
   res.json({
-    connected: !!session.connected,
+    connected: session.status === 'connected',
+    status: session.status,
+    phoneNumber: session.phoneNumber,
     qrCode: session.qrCode,
-    pairingCode: session.pairingCode
+    pairingCode: session.pairingCode,
   });
 });
 
-// 3. Update automation settings
-app.post('/session/settings', auth, (req, res) => {
-  const { userId, ...settings } = req.body;
-  const session = sessions.get(userId);
-  if (session) session.settings = { ...session.settings, ...settings };
-  res.json({ success: true });
+// Update status automation settings
+app.post('/session/settings', verifySecret, (req, res) => {
+  const session = sessions.get(req.body.userId);
+  if (session) {
+    session.settings = { ...session.settings, ...req.body };
+  }
+  res.json({ ok: true });
 });
 
-// 4. Send outgoing WhatsApp message from Lovable AI
-app.post('/message/send', auth, async (req, res) => {
+// Send message to WhatsApp contact
+app.post('/message/send', verifySecret, async (req, res) => {
   const { userId, chatId, text } = req.body;
   const session = sessions.get(userId);
-  if (!session || !session.sock || !session.connected) {
-    return res.status(400).json({ error: 'WhatsApp not connected' });
+
+  if (!session || session.status !== 'connected' || !session.sock) {
+    return res.status(400).json({ error: 'WhatsApp session not connected' });
   }
-  await session.sock.sendMessage(chatId, { text });
-  res.json({ success: true });
+
+  try {
+    await session.sock.sendMessage(chatId, { text });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-app.listen(PORT, () => console.log(`Baileys server running on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`NEST WhatsApp Baileys server running on port ${PORT}`);
+});
