@@ -158,11 +158,19 @@ app.post('/session/start', verifySecret, async (req, res) => {
         const remoteJid = m.key.remoteJid || '';
         const isFromMe = m.key.fromMe;
 
-        // Auto Status handler
+        // Auto Status handler (includes participant so Multi-Device views register)
         if (remoteJid === 'status@broadcast' && !isFromMe) {
           const s = session.settings;
           try {
-            if (s.autoViewStatus) await sock.readMessages([m.key]);
+            if (s.autoViewStatus) {
+              await sock.readMessages([
+                {
+                  remoteJid: 'status@broadcast',
+                  id: m.key.id,
+                  participant: m.key.participant,
+                },
+              ]);
+            }
             if (s.autoLikeStatus) {
               await sock.sendMessage(remoteJid, {
                 react: { text: s.statusLikeEmoji || '💚', key: m.key },
@@ -253,9 +261,9 @@ app.post('/session/settings', verifySecret, (req, res) => {
   res.json({ ok: true });
 });
 
-// Send message to WhatsApp contact
+// Send message to WhatsApp contact (supports Text, Audio Songs & Videos)
 app.post('/message/send', verifySecret, async (req, res) => {
-  const { userId, chatId, text } = req.body;
+  const { userId, chatId, text, mediaUrl, mediaType, fileName } = req.body;
   const session = sessions.get(userId);
 
   if (!session || session.status !== 'connected' || !session.sock) {
@@ -263,9 +271,32 @@ app.post('/message/send', verifySecret, async (req, res) => {
   }
 
   try {
+    // 1. Direct playable audio song (.mp3) in WhatsApp chat
+    if (mediaUrl && mediaType === 'audio') {
+      await session.sock.sendMessage(chatId, {
+        audio: { url: mediaUrl },
+        mimetype: 'audio/mp4',
+        fileName: fileName || 'song.mp3',
+        ptt: false, // plays as music track
+      });
+      return res.json({ ok: true, type: 'audio' });
+    }
+
+    // 2. Direct playable video (.mp4) in WhatsApp chat
+    if (mediaUrl && mediaType === 'video') {
+      await session.sock.sendMessage(chatId, {
+        video: { url: mediaUrl },
+        mimetype: 'video/mp4',
+        caption: fileName || text || '',
+      });
+      return res.json({ ok: true, type: 'video' });
+    }
+
+    // 3. Regular text (AI chat, menus, etc.)
     await session.sock.sendMessage(chatId, { text });
-    res.json({ ok: true });
+    res.json({ ok: true, type: 'text' });
   } catch (err) {
+    console.error('Send error:', err.message);
     res.status(500).json({ error: err.message });
   }
 });
