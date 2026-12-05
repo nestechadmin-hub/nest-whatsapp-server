@@ -16,7 +16,10 @@ app.use(express.json({ limit: '10mb' }));
 
 const PORT = process.env.PORT || 3000;
 const API_SECRET = process.env.API_SECRET || '';
-const WEBHOOK_URL = process.env.WEBHOOK_URL || '';
+const WEBHOOK_URL =
+  process.env.WEBHOOK_URL ||
+  process.env.LOVABLE_WEBHOOK_URL ||
+  'https://nest-multilingual-chat-assistant.lovable.app/api/public/whatsapp-webhook';
 const SESSIONS_DIR = process.env.SESSIONS_DIR || './sessions';
 
 if (!fs.existsSync(SESSIONS_DIR)) {
@@ -24,7 +27,7 @@ if (!fs.existsSync(SESSIONS_DIR)) {
 }
 
 // In-memory state per session
-const sessions = new Map(); // userId -> { sock, qr, status, pairingCode, settings, presenceTimer }
+const sessions = new Map();
 
 function getSessionPath(userId) {
   const safe = String(userId).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -126,11 +129,10 @@ async function initSession(userId, options = {}) {
         const code = await sock.requestPairingCode(cleanNumber);
         sessionData.pairingCode = code;
         sessionData.status = 'awaiting_pairing_code';
-        console.log(`[session ${userId}] pairing code generated: ${code}`);
       } catch (err) {
         console.error(`[session ${userId}] pairing code error:`, err.message);
       }
-    }, 3000);
+    }, 2000);
   }
 
   sock.ev.on('creds.update', saveCreds);
@@ -143,62 +145,54 @@ async function initSession(userId, options = {}) {
       sessionData.pairingCode = null;
       try {
         sessionData.qr = await QRCode.toDataURL(qr);
-        console.log(`[session ${userId}] fresh QR generated`);
-      } catch (e) {
-        sessionData.qr = qr;
+        console.log(`[session ${userId}] new QR generated`);
+      } catch (err) {
+        console.error(`[session ${userId}] QR generation failed:`, err);
       }
     }
 
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`[session ${userId}] closed: status ${statusCode}, shouldReconnect=${shouldReconnect}`);
+      console.log(`[session ${userId}] closed. code: ${statusCode}, shouldReconnect: ${shouldReconnect}`);
 
-      if (sessionData.presenceTimer) {
-        clearInterval(sessionData.presenceTimer);
-        sessionData.presenceTimer = null;
-      }
-
-      sessionData.status = 'disconnected';
-      sessionData.qr = null;
-      sessionData.pairingCode = null;
-
-      forwardToWebhook('connection.update', { userId, status: 'disconnected', reason: statusCode });
+      if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
+      sessionData.presenceTimer = null;
 
       if (shouldReconnect) {
-        // WhatsApp drops code 515 right after linking to finish encryption handshake — reconnect fast
-        const delay = statusCode === 515 ? 1500 : 5000;
-        console.log(`[session ${userId}] reconnecting in ${delay}ms...`);
-        setTimeout(() => initSession(userId, { phoneNumber: options.phoneNumber }), delay);
+        sessionData.status = 'reconnecting';
+        setTimeout(() => {
+          initSession(userId, { force: false }).catch((err) => {
+            console.error(`[session ${userId}] reconnect failed:`, err);
+          });
+        }, 1500);
+      } else {
+        sessionData.status = 'disconnected';
+        sessions.delete(userId);
+        if (fs.existsSync(sessionDir)) {
+          fs.rmSync(sessionDir, { recursive: true, force: true });
+        }
       }
-    } else if (connection === 'open') {
+    }
+
+    if (connection === 'open') {
       console.log(`[session ${userId}] connected successfully!`);
       sessionData.status = 'connected';
       sessionData.qr = null;
       sessionData.pairingCode = null;
 
-      // Setup 24/7 Always Online presence heartbeat
-      if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
-      sessionData.presenceTimer = setInterval(async () => {
-        try {
-          if (sessionData.settings.alwaysOnline && sessionData.sock) {
-            await sessionData.sock.sendPresenceUpdate('available');
-          }
-        } catch (_) {}
-      }, 25000);
-
-      // Send initial presence immediately if enabled
-      if (sessionData.settings.alwaysOnline) {
-        try {
-          await sock.sendPresenceUpdate('available');
-        } catch (_) {}
-      }
-
-      forwardToWebhook('connection.update', {
-        userId,
-        status: 'connected',
-        phone: sock.user?.id?.split(':')[0],
-      });
+      // 24/7 Always Online Presence heartbeat
+      try {
+        if (sessionData.settings.alwaysOnline) {
+          sock.sendPresenceUpdate('available').catch(() => {});
+          if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
+          sessionData.presenceTimer = setInterval(() => {
+            if (sessionData.status === 'connected' && sessionData.settings.alwaysOnline) {
+              sock.sendPresenceUpdate('available').catch(() => {});
+            }
+          }, 25000);
+        }
+      } catch (_) {}
     }
   });
 
@@ -210,49 +204,28 @@ async function initSession(userId, options = {}) {
       if (!m.message) continue;
       const jid = m.key.remoteJid || '';
 
-      // Auto Status handling
+      // Skip status updates and group chats for AI replies
       if (jid === 'status@broadcast') {
-        const { autoViewStatus, autoLikeStatus, autoCommentStatus, statusCommentText } = sessionData.settings;
-
-        if (autoViewStatus) {
-          try {
-            // Must pass remoteJid, id, and participant for WhatsApp Multi-Device
+        const s = sessionData.settings;
+        try {
+          if (s.autoViewStatus) {
             await sock.readMessages([
-              {
-                remoteJid: 'status@broadcast',
-                id: m.key.id,
-                participant: m.key.participant,
-              },
+              { remoteJid: 'status@broadcast', id: m.key.id, participant: m.key.participant },
             ]);
-          } catch (e) {
-            console.error(`[status auto-view error]:`, e.message);
           }
-        }
-
-        if (autoLikeStatus) {
-          try {
-            await sock.sendMessage(
-              'status@broadcast',
-              { react: { text: '❤️', key: m.key } },
-              { statusJidList: [m.key.participant] }
-            );
-          } catch (e) {
-            console.error(`[status auto-like error]:`, e.message);
+          if (s.autoLikeStatus) {
+            await sock.sendMessage('status@broadcast', {
+              react: { text: '💚', key: m.key },
+            });
           }
-        }
-
-        if (autoCommentStatus && statusCommentText && m.key.participant) {
-          try {
-            await sock.sendMessage(m.key.participant, { text: statusCommentText }, { quoted: m });
-          } catch (e) {
-            console.error(`[status auto-comment error]:`, e.message);
-          }
+        } catch (err) {
+          console.error(`[status] error handling status:`, err.message);
         }
         continue;
       }
 
-      // Ignore group chats and self messages for private AI chat
-      if (jid.endsWith('@g.us') || m.key.fromMe) continue;
+      if (jid.endsWith('@g.us')) continue; // Ignore groups
+      if (m.key.fromMe) continue; // Anti-loop: ignore own messages
 
       const text =
         m.message.conversation ||
@@ -263,15 +236,18 @@ async function initSession(userId, options = {}) {
 
       if (!text.trim()) continue;
 
-      const sender = jid.replace('@s.whatsapp.net', '');
+      const sender = jid.replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
       const pushName = m.pushName || 'User';
 
+      // Forward with BOTH sets of field names so the webhook always accepts it
       forwardToWebhook('messages.upsert', {
         userId,
         chatId: jid,
         sender,
+        senderPhone: sender,
         pushName,
         text: text.trim(),
+        message: text.trim(),
         messageId: m.key.id,
         timestamp: m.messageTimestamp,
       });
@@ -384,7 +360,7 @@ app.post('/message/send', verifySecret, async (req, res) => {
         audio: { url: mediaUrl },
         mimetype: 'audio/mp4',
         fileName: fileName ? (fileName.endsWith('.mp3') ? fileName : `${fileName}.mp3`) : 'music.mp3',
-        ptt: false, // Sent as a playable music track, not a voice note
+        ptt: false,
       });
       return res.json({ ok: true, mediaSent: true });
     }
