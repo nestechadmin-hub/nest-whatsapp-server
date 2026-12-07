@@ -11,7 +11,6 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  Browsers,
 } = baileys;
 
 const app = express();
@@ -72,22 +71,38 @@ async function forwardToWebhook(event, payload) {
 
 async function initSession(userId, options = {}) {
   const sessionDir = getSessionPath(userId);
-  const existing = sessions.get(userId);
+  let sessionData = sessions.get(userId);
 
-  if (options.force && fs.existsSync(sessionDir)) {
+  // If force reset requested or user clicked Reset
+  if (options.force) {
     console.log(`[session ${userId}] force reset requested, wiping auth folder...`);
+    if (sessionData) {
+      if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
+      if (sessionData.reconnectTimer) clearTimeout(sessionData.reconnectTimer);
+      if (sessionData.sock) {
+        try {
+          sessionData.sock.ev.removeAllListeners();
+          sessionData.sock.end(undefined);
+        } catch (_) {}
+      }
+    }
     try {
-      if (existing?.presenceTimer) clearInterval(existing.presenceTimer);
-      if (existing?.sock) existing.sock.end(undefined);
-    } catch (_) {}
-    try {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
+      if (fs.existsSync(sessionDir)) {
+        fs.rmSync(sessionDir, { recursive: true, force: true });
+      }
     } catch (_) {}
     sessions.delete(userId);
+    sessionData = null;
   }
 
-  if (sessions.has(userId) && sessions.get(userId).status === 'connected') {
-    return sessions.get(userId);
+  // If already connected and not forcing, return existing
+  if (sessionData && sessionData.status === 'connected' && !options.force) {
+    return sessionData;
+  }
+
+  // Prevent duplicate concurrent starts
+  if (sessionData && sessionData.isStarting) {
+    return sessionData;
   }
 
   const defaultSettings = {
@@ -100,203 +115,214 @@ async function initSession(userId, options = {}) {
     alwaysOnline: Boolean(options.alwaysOnline ?? options.always_online ?? true),
   };
 
-  const sessionData = sessions.get(userId) || {
-    sock: null,
-    qr: null,
-    qrCode: null,
-    pairingCode: null,
-    phoneNumber: null,
-    status: 'starting',
-    settings: defaultSettings,
-    presenceTimer: null,
-  };
+  if (!sessionData) {
+    sessionData = {
+      sock: null,
+      qr: null,
+      qrCode: null,
+      pairingCode: null,
+      phoneNumber: null,
+      status: 'starting',
+      settings: defaultSettings,
+      presenceTimer: null,
+      reconnectTimer: null,
+      isStarting: false,
+    };
+    sessions.set(userId, sessionData);
+  } else {
+    sessionData.settings = { ...sessionData.settings, ...defaultSettings };
+  }
 
-  sessionData.settings = { ...sessionData.settings, ...defaultSettings };
-  sessions.set(userId, sessionData);
+  sessionData.isStarting = true;
 
-  // Close previous socket if any before reconnecting
+  // Cleanly close any previous socket and detach listeners
   if (sessionData.sock) {
     try {
+      sessionData.sock.ev.removeAllListeners();
       sessionData.sock.end(undefined);
     } catch (_) {}
+    sessionData.sock = null;
   }
 
-  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
-  const { version } = await fetchLatestBaileysVersion();
-  const logger = pino({ level: 'silent' });
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const { version } = await fetchLatestBaileysVersion();
+    const logger = pino({ level: 'silent' });
 
-  const sock = makeWASocket({
-    version,
-    logger,
-    printQRInTerminal: false,
-    auth: state,
-    browser: Browsers ? Browsers.ubuntu('Chrome') : ['Ubuntu', 'Chrome', '20.0.04'],
-    generateHighQualityLinkPreview: true,
-    syncFullHistory: false,
-  });
+    const sock = makeWASocket({
+      version,
+      logger,
+      printQRInTerminal: false,
+      auth: state,
+      syncFullHistory: false,
+    });
 
-  sessionData.sock = sock;
+    sessionData.sock = sock;
+    sessionData.isStarting = false;
 
-  // Pairing code flow if phone number provided and not registered
-  if (options.phoneNumber && !state.creds?.registered) {
-    setTimeout(async () => {
-      try {
-        const cleanNumber = String(options.phoneNumber).replace(/[^0-9]/g, '');
-        console.log(`[session ${userId}] requesting pairing code for ${cleanNumber}`);
-        const code = await sock.requestPairingCode(cleanNumber);
-        sessionData.pairingCode = code;
-        sessionData.status = 'awaiting_pairing_code';
-        console.log(`[session ${userId}] pairing code ready: ${code}`);
-      } catch (err) {
-        console.error(`[session ${userId}] pairing code error:`, err.message);
-      }
-    }, 2000);
-  }
-
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    // Keep pairing code active — never wipe it when QR arrives
-    if (qr) {
-      try {
-        const qrDataUrl = await qrcode.toDataURL(qr);
-        sessionData.qr = qrDataUrl;
-        sessionData.qrCode = qrDataUrl;
-      } catch (_) {}
-      if (!sessionData.pairingCode) {
-        sessionData.status = 'awaiting_qr';
-      }
+    // Pairing code flow if phone number provided and not registered
+    if (options.phoneNumber && !state.creds?.registered) {
+      setTimeout(async () => {
+        try {
+          const cleanNumber = String(options.phoneNumber).replace(/[^0-9]/g, '');
+          console.log(`[session ${userId}] requesting pairing code for ${cleanNumber}`);
+          const code = await sock.requestPairingCode(cleanNumber);
+          sessionData.pairingCode = code;
+          sessionData.status = 'awaiting_pairing_code';
+          console.log(`[session ${userId}] pairing code ready: ${code}`);
+        } catch (err) {
+          console.error(`[session ${userId}] pairing code error:`, err.message);
+        }
+      }, 2000);
     }
 
-    if (connection === 'close') {
-      const statusCode = lastDisconnect?.error?.output?.statusCode;
-      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-      console.log(`[session ${userId}] closed. code: ${statusCode}, shouldReconnect: ${shouldReconnect}`);
+    sock.ev.on('creds.update', saveCreds);
 
-      if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
-      sessionData.presenceTimer = null;
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
 
-      if (shouldReconnect) {
-        sessionData.status = 'reconnecting';
-        setTimeout(() => {
-          initSession(userId, { force: false }).catch((err) => {
-            console.error(`[session ${userId}] reconnect failed:`, err);
-          });
-        }, 1500);
-      } else {
-        sessionData.status = 'disconnected';
-        sessionData.pairingCode = null;
+      if (qr) {
+        try {
+          const qrDataUrl = await qrcode.toDataURL(qr);
+          sessionData.qr = qrDataUrl;
+          sessionData.qrCode = qrDataUrl;
+        } catch (_) {}
+        if (!sessionData.pairingCode) {
+          sessionData.status = 'awaiting_qr';
+        }
+      }
+
+      if (connection === 'close') {
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const isRegistered = Boolean(state.creds?.registered);
+
+        console.log(`[session ${userId}] connection closed. code: ${statusCode}, registered: ${isRegistered}`);
+
+        if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
+        sessionData.presenceTimer = null;
+
+        if (isLoggedOut) {
+          console.log(`[session ${userId}] logged out, clearing session...`);
+          sessionData.status = 'disconnected';
+          sessionData.pairingCode = null;
+          sessionData.qr = null;
+          sessionData.qrCode = null;
+          sessions.delete(userId);
+          try {
+            if (fs.existsSync(sessionDir)) {
+              fs.rmSync(sessionDir, { recursive: true, force: true });
+            }
+          } catch (_) {}
+          return;
+        }
+
+        // CRITICAL FIX: Only auto-reconnect if already linked/registered.
+        // During pairing/QR mode, do NOT fast-loop reconnect.
+        if (isRegistered) {
+          sessionData.status = 'reconnecting';
+          if (sessionData.reconnectTimer) clearTimeout(sessionData.reconnectTimer);
+          sessionData.reconnectTimer = setTimeout(() => {
+            initSession(userId, { force: false }).catch((err) => {
+              console.error(`[session ${userId}] reconnect error:`, err);
+            });
+          }, 3000);
+        } else {
+          sessionData.status = 'disconnected';
+        }
+      }
+
+      if (connection === 'open') {
+        console.log(`[session ${userId}] connected successfully!`);
+        sessionData.status = 'connected';
         sessionData.qr = null;
         sessionData.qrCode = null;
-        sessions.delete(userId);
-        if (fs.existsSync(sessionDir)) {
-          try {
-            fs.rmSync(sessionDir, { recursive: true, force: true });
-          } catch (_) {}
-        }
-      }
-    }
+        sessionData.pairingCode = null;
 
-    if (connection === 'open') {
-      console.log(`[session ${userId}] connected successfully!`);
-      sessionData.status = 'connected';
-      sessionData.qr = null;
-      sessionData.qrCode = null;
-      sessionData.pairingCode = null;
+        const jid = sock.user?.id || '';
+        sessionData.phoneNumber = jid.split(':')[0] || jid.split('@')[0];
 
-      const jid = sock.user?.id || '';
-      sessionData.phoneNumber = jid.split(':')[0] || jid.split('@')[0];
-
-      // 24/7 Always Online Presence heartbeat
-      try {
-        if (sessionData.settings.alwaysOnline) {
-          sock.sendPresenceUpdate('available').catch(() => {});
-          if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
-          sessionData.presenceTimer = setInterval(() => {
-            if (sessionData.status === 'connected' && sessionData.settings.alwaysOnline) {
-              sock.sendPresenceUpdate('available').catch(() => {});
-            }
-          }, 25000);
-        }
-      } catch (_) {}
-    }
-  });
-
-  // Handle incoming messages & Statuses
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-
-    for (const m of messages) {
-      if (!m.message) continue;
-      const jid = m.key.remoteJid || '';
-
-      // Auto Status: View, Like, and Comment
-      if (jid === 'status@broadcast' && !m.key.fromMe) {
-        const s = sessionData.settings;
+        // 24/7 Always Online Presence heartbeat
         try {
-          if (s.autoViewStatus) {
-            await sock.readMessages([
-              { remoteJid: 'status@broadcast', id: m.key.id, participant: m.key.participant },
-            ]);
+          if (sessionData.settings.alwaysOnline) {
+            sock.sendPresenceUpdate('available').catch(() => {});
+            if (sessionData.presenceTimer) clearInterval(sessionData.presenceTimer);
+            sessionData.presenceTimer = setInterval(() => {
+              if (sessionData.status === 'connected' && sessionData.settings.alwaysOnline) {
+                sock.sendPresenceUpdate('available').catch(() => {});
+              }
+            }, 25000);
           }
-
-          if (s.autoLikeStatus) {
-            await sock.sendMessage(
-              'status@broadcast',
-              { react: { text: s.statusLikeEmoji || '❤️', key: m.key } },
-              { statusJidList: [m.key.participant] }
-            );
-          }
-
-          if (s.autoCommentStatus && s.statusComments && m.key.participant) {
-            const comments = s.statusComments.split(',').map((c) => c.trim()).filter(Boolean);
-            if (comments.length > 0) {
-              const comment = comments[Math.floor(Math.random() * comments.length)];
-              await sock.sendMessage(m.key.participant, { text: comment }, { quoted: m });
-            }
-          }
-        } catch (err) {
-          console.error(`[status] error handling status:`, err.message);
-        }
-        continue;
+        } catch (_) {}
       }
+    });
 
-      if (jid.endsWith('@g.us')) continue; // Ignore groups
-      if (m.key.fromMe) continue; // Anti-loop: ignore own messages
+    sock.ev.on('messages.upsert', async ({ messages: upsertMessages, type }) => {
+      if (type !== 'notify') return;
 
-      const text =
-        m.message.conversation ||
-        m.message.extendedTextMessage?.text ||
-        m.message.imageMessage?.caption ||
-        m.message.videoMessage?.caption ||
-        '';
+      for (const m of upsertMessages) {
+        if (!m.message) continue;
+        const remoteJid = m.key.remoteJid || '';
+        const isFromMe = m.key.fromMe;
 
-      if (!text.trim()) continue;
+        // Auto Status handler
+        if (remoteJid === 'status@broadcast' && !isFromMe) {
+          const s = sessionData.settings;
+          try {
+            if (s.autoViewStatus) {
+              await sock.readMessages([m.key]);
+            }
+            if (s.autoLikeStatus) {
+              await sock.sendMessage(
+                remoteJid,
+                { react: { text: s.statusLikeEmoji || '❤️', key: m.key } },
+                { statusJidList: [m.key.participant] }
+              );
+            }
+            if (s.autoCommentStatus && s.statusComments) {
+              const comments = s.statusComments.split(',').map((c) => c.trim()).filter(Boolean);
+              if (comments.length > 0) {
+                const comment = comments[Math.floor(Math.random() * comments.length)];
+                await sock.sendMessage(m.key.participant || remoteJid, { text: comment }, { quoted: m });
+              }
+            }
+          } catch (e) {
+            console.error('Status error:', e.message);
+          }
+          continue;
+        }
 
-      const sender = jid.replace('@s.whatsapp.net', '').replace(/[^0-9]/g, '');
-      const pushName = m.pushName || 'User';
+        if (isFromMe || remoteJid.endsWith('@g.us')) continue;
 
-      // Forward with BOTH field names so the webhook always succeeds
-      forwardToWebhook('messages.upsert', {
-        userId,
-        chatId: jid,
-        sender,
-        senderPhone: sender,
-        pushName,
-        text: text.trim(),
-        message: text.trim(),
-        messageId: m.key.id,
-        timestamp: m.messageTimestamp,
-      });
-    }
-  });
+        const senderJid = m.key.participant || remoteJid;
+        const senderPhone = senderJid.split('@')[0].split(':')[0];
+        const text =
+          m.message?.conversation ||
+          m.message?.extendedTextMessage?.text ||
+          m.message?.imageMessage?.caption ||
+          m.message?.videoMessage?.caption ||
+          '';
 
-  return sessionData;
+        if (!text) continue;
+
+        forwardToWebhook('message', {
+          userId,
+          chatId: remoteJid,
+          sender: senderJid,
+          senderPhone,
+          text,
+          message: text,
+          pushName: m.pushName || senderPhone,
+        });
+      }
+    });
+
+    return sessionData;
+  } catch (err) {
+    sessionData.isStarting = false;
+    throw err;
+  }
 }
-
-// ------------------- API ROUTES -------------------
 
 app.get('/', (req, res) => {
   res.json({
@@ -326,7 +352,6 @@ app.post('/session/start', verifySecret, async (req, res) => {
   }
 });
 
-// Support both query param (?userId=...) AND path param (/:userId)
 function handleStatus(req, res) {
   const userId = req.query.userId || req.params.userId;
   if (!userId) return res.status(400).json({ error: 'userId is required' });
@@ -402,7 +427,7 @@ app.post('/session/settings', verifySecret, async (req, res) => {
   res.json({ ok: true, settings: session.settings });
 });
 
-// MEDIA-AWARE MESSAGE SENDER (Supports in-chat MP3 Audio, MP4 Video, and Text)
+// MEDIA-AWARE SENDER (MP3 Audio, MP4 Video, and Text)
 app.post('/message/send', verifySecret, async (req, res) => {
   const { userId, chatId, text, mediaUrl, mediaType, fileName } = req.body;
   if (!userId || !chatId) {
@@ -417,7 +442,6 @@ app.post('/message/send', verifySecret, async (req, res) => {
   try {
     const targetJid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
 
-    // 1. Audio / Music (MP3) in-chat delivery
     if (mediaType === 'audio' && mediaUrl) {
       console.log(`[message/send] sending in-chat audio to ${targetJid}: ${fileName || 'music.mp3'}`);
       await session.sock.sendMessage(targetJid, {
@@ -429,7 +453,6 @@ app.post('/message/send', verifySecret, async (req, res) => {
       return res.json({ ok: true, mediaSent: true });
     }
 
-    // 2. Video (MP4) in-chat delivery
     if (mediaType === 'video' && mediaUrl) {
       console.log(`[message/send] sending in-chat video to ${targetJid}: ${fileName || 'video.mp4'}`);
       await session.sock.sendMessage(targetJid, {
@@ -440,7 +463,6 @@ app.post('/message/send', verifySecret, async (req, res) => {
       return res.json({ ok: true, mediaSent: true });
     }
 
-    // 3. Regular text fallback
     if (text) {
       await session.sock.sendMessage(targetJid, { text });
       return res.json({ ok: true, mediaSent: false });
@@ -460,6 +482,7 @@ app.post('/session/logout', verifySecret, async (req, res) => {
   const session = sessions.get(String(userId));
   if (session) {
     if (session.presenceTimer) clearInterval(session.presenceTimer);
+    if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
     try {
       if (session.sock) await session.sock.logout();
     } catch (_) {}
