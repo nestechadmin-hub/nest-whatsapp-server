@@ -1,3 +1,9 @@
+/**
+ * NEST WhatsApp Baileys Automation Server
+ * Supports: Multi-session QR/Pairing, Anti-Delete, View-Once Recovery,
+ * Auto Status (View/Like/Comment), 24/7 Always Online, In-Chat Media Sender (.play).
+ */
+
 const express = require('express');
 const cors = require('cors');
 const qrcode = require('qrcode');
@@ -11,18 +17,19 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  downloadContentFromMessage,
 } = baileys;
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '15mb' }));
 
 const PORT = process.env.PORT || 3000;
 const API_SECRET = process.env.API_SECRET || '';
 const LOVABLE_WEBHOOK_URL =
   process.env.LOVABLE_WEBHOOK_URL ||
   process.env.WEBHOOK_URL ||
-  'https://nest-multilingual-chat-assistant.lovable.app/api/public/whatsapp-webhook';
+  'https://nestwa.com/api/public/whatsapp-webhook';
 const SESSIONS_DIR = process.env.SESSIONS_DIR || './sessions';
 
 if (!fs.existsSync(SESSIONS_DIR)) {
@@ -31,6 +38,15 @@ if (!fs.existsSync(SESSIONS_DIR)) {
 
 // In-memory state per session
 const sessions = new Map();
+
+// Helper: Convert stream to buffer for media downloads
+async function bufferFromStream(stream) {
+  let buffer = Buffer.from([]);
+  for await (const chunk of stream) {
+    buffer = Buffer.concat([buffer, chunk]);
+  }
+  return buffer;
+}
 
 function getSessionPath(userId) {
   const safe = String(userId).replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -73,7 +89,7 @@ async function initSession(userId, options = {}) {
   const sessionDir = getSessionPath(userId);
   let sessionData = sessions.get(userId);
 
-  // If force reset requested or user clicked Reset
+  // Force reset if requested
   if (options.force) {
     console.log(`[session ${userId}] force reset requested, wiping auth folder...`);
     if (sessionData) {
@@ -95,7 +111,7 @@ async function initSession(userId, options = {}) {
     sessionData = null;
   }
 
-  // If already connected and not forcing, return existing
+  // Return existing connected session
   if (sessionData && sessionData.status === 'connected' && !options.force) {
     return sessionData;
   }
@@ -113,6 +129,8 @@ async function initSession(userId, options = {}) {
     autoCommentStatus: Boolean(options.autoCommentStatus ?? options.auto_comment_status ?? false),
     statusComments: options.statusComments || options.status_comments || 'Nice status! 🔥',
     alwaysOnline: Boolean(options.alwaysOnline ?? options.always_online ?? true),
+    antiDelete: Boolean(options.antiDelete ?? options.anti_delete ?? false),
+    viewOnceRecovery: Boolean(options.viewOnceRecovery ?? options.view_once_recovery ?? false),
   };
 
   if (!sessionData) {
@@ -127,6 +145,7 @@ async function initSession(userId, options = {}) {
       presenceTimer: null,
       reconnectTimer: null,
       isStarting: false,
+      messageCache: new Map(), // Caches recent messages for Anti-Delete (max 1000)
     };
     sessions.set(userId, sessionData);
   } else {
@@ -135,7 +154,7 @@ async function initSession(userId, options = {}) {
 
   sessionData.isStarting = true;
 
-  // Cleanly close any previous socket and detach listeners
+  // Cleanly close any previous socket
   if (sessionData.sock) {
     try {
       sessionData.sock.ev.removeAllListeners();
@@ -160,7 +179,7 @@ async function initSession(userId, options = {}) {
     sessionData.sock = sock;
     sessionData.isStarting = false;
 
-    // Pairing code flow if phone number provided and not registered
+    // Pairing code flow if phone number is provided
     if (options.phoneNumber && !state.creds?.registered) {
       setTimeout(async () => {
         try {
@@ -217,8 +236,7 @@ async function initSession(userId, options = {}) {
           return;
         }
 
-        // CRITICAL FIX: Only auto-reconnect if already linked/registered.
-        // During pairing/QR mode, do NOT fast-loop reconnect.
+        // Auto-reconnect if registered
         if (isRegistered) {
           sessionData.status = 'reconnecting';
           if (sessionData.reconnectTimer) clearTimeout(sessionData.reconnectTimer);
@@ -260,12 +278,16 @@ async function initSession(userId, options = {}) {
     sock.ev.on('messages.upsert', async ({ messages: upsertMessages, type }) => {
       if (type !== 'notify') return;
 
+      const myJid = sock.user?.id?.split(':')[0] + '@s.whatsapp.net';
+
       for (const m of upsertMessages) {
         if (!m.message) continue;
         const remoteJid = m.key.remoteJid || '';
         const isFromMe = m.key.fromMe;
+        const senderJid = m.key.participant || remoteJid;
+        const senderPhone = senderJid.split('@')[0].split(':')[0];
 
-        // Auto Status handler
+        // 1. AUTO STATUS HANDLER (View / Like / Comment)
         if (remoteJid === 'status@broadcast' && !isFromMe) {
           const s = sessionData.settings;
           try {
@@ -292,10 +314,75 @@ async function initSession(userId, options = {}) {
           continue;
         }
 
-        if (isFromMe || remoteJid.endsWith('@g.us')) continue;
+        // 2. ANTI-DELETE ENGINE
+        // Detect revoke requests
+        const protocolMsg = m.message?.protocolMessage;
+        if (protocolMsg && (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE')) {
+          if (sessionData.settings.antiDelete) {
+            const deletedId = protocolMsg.key?.id;
+            const cached = sessionData.messageCache.get(deletedId);
+            if (cached && myJid) {
+              try {
+                const timeStr = new Date(cached.timestamp).toLocaleTimeString();
+                const alertHeader = `🚫 *[NEST Anti-Delete Recovery]*\n\n` +
+                  `👤 *From:* +${cached.senderPhone}\n` +
+                  `🕒 *Time:* ${timeStr}\n` +
+                  `💬 *Chat:* ${cached.remoteJid.includes('@g.us') ? 'Group Chat' : 'Direct Chat'}`;
 
-        const senderJid = m.key.participant || remoteJid;
-        const senderPhone = senderJid.split('@')[0].split(':')[0];
+                if (cached.mediaBuffer) {
+                  const sendOpts = {};
+                  sendOpts[cached.mediaType] = cached.mediaBuffer;
+                  sendOpts.caption = `${alertHeader}\n\n📄 *Caption:* ${cached.text || '(No caption)'}`;
+                  await sock.sendMessage(myJid, sendOpts);
+                } else if (cached.text) {
+                  await sock.sendMessage(myJid, {
+                    text: `${alertHeader}\n\n📝 *Deleted Message:* \n"${cached.text}"`,
+                  });
+                }
+              } catch (err) {
+                console.error('[anti-delete] failed to send alert:', err.message);
+              }
+            }
+          }
+          continue;
+        }
+
+        // 3. VIEW-ONCE RECOVERY
+        const viewOnce =
+          m.message?.viewOnceMessage?.message ||
+          m.message?.viewOnceMessageV2?.message ||
+          m.message?.viewOnceMessageV2Extension?.message;
+
+        if (viewOnce && sessionData.settings.viewOnceRecovery && myJid && !isFromMe) {
+          try {
+            const mediaType = viewOnce.imageMessage
+              ? 'image'
+              : viewOnce.videoMessage
+              ? 'video'
+              : viewOnce.audioMessage
+              ? 'audio'
+              : null;
+
+            if (mediaType) {
+              const mediaObj = viewOnce[`${mediaType}Message`];
+              const stream = await downloadContentFromMessage(mediaObj, mediaType);
+              const buffer = await bufferFromStream(stream);
+
+              const sendOpts = {};
+              sendOpts[mediaType] = buffer;
+              sendOpts.caption = `👁️ *[NEST View-Once Captured]*\n\n` +
+                `👤 *Sender:* +${senderPhone}\n` +
+                `💬 *Caption:* ${mediaObj.caption || '(None)'}`;
+
+              await sock.sendMessage(myJid, sendOpts);
+              console.log(`[view-once] recovered and forwarded ${mediaType} from +${senderPhone}`);
+            }
+          } catch (err) {
+            console.error('[view-once] recovery failed:', err.message);
+          }
+        }
+
+        // Extract text content
         const text =
           m.message?.conversation ||
           m.message?.extendedTextMessage?.text ||
@@ -303,8 +390,42 @@ async function initSession(userId, options = {}) {
           m.message?.videoMessage?.caption ||
           '';
 
+        // Cache incoming messages for Anti-Delete (max 1000 items)
+        if (m.key.id && !isFromMe) {
+          if (sessionData.messageCache.size > 1000) {
+            const oldestKey = sessionData.messageCache.keys().next().value;
+            sessionData.messageCache.delete(oldestKey);
+          }
+
+          let mediaBuffer = null;
+          let mediaType = null;
+          try {
+            if (m.message?.imageMessage) {
+              mediaType = 'image';
+              const s = await downloadContentFromMessage(m.message.imageMessage, 'image');
+              mediaBuffer = await bufferFromStream(s);
+            } else if (m.message?.videoMessage) {
+              mediaType = 'video';
+              const s = await downloadContentFromMessage(m.message.videoMessage, 'video');
+              mediaBuffer = await bufferFromStream(s);
+            }
+          } catch (_) {}
+
+          sessionData.messageCache.set(m.key.id, {
+            text,
+            mediaType,
+            mediaBuffer,
+            senderPhone,
+            remoteJid,
+            timestamp: Date.now(),
+          });
+        }
+
+        // Skip bot's own outgoing messages and group messages from AI auto-reply
+        if (isFromMe || remoteJid.endsWith('@g.us')) continue;
         if (!text) continue;
 
+        // Forward user message to NEST AI assistant
         forwardToWebhook('message', {
           userId,
           chatId: remoteJid,
@@ -324,15 +445,18 @@ async function initSession(userId, options = {}) {
   }
 }
 
+// HEALTH CHECK
 app.get('/', (req, res) => {
   res.json({
     name: 'Nest WhatsApp Automation Baileys Server',
     status: 'running',
     activeSessions: sessions.size,
+    features: ['Anti-Delete', 'View-Once', 'Status-Automation', 'Always-Online', 'Media-Sender'],
     time: new Date().toISOString(),
   });
 });
 
+// START / LINK SESSION
 app.post('/session/start', verifySecret, async (req, res) => {
   const { userId, phoneNumber, force, ...customSettings } = req.body;
   if (!userId) return res.status(400).json({ error: 'userId is required' });
@@ -374,6 +498,7 @@ function handleStatus(req, res) {
 app.get('/session/status', verifySecret, handleStatus);
 app.get('/session/status/:userId', verifySecret, handleStatus);
 
+// UPDATE SETTINGS (Anti-delete, View-once, Always Online, Status Automation)
 app.post('/session/settings', verifySecret, async (req, res) => {
   const {
     userId,
@@ -390,6 +515,10 @@ app.post('/session/settings', verifySecret, async (req, res) => {
     status_comments,
     alwaysOnline,
     always_online,
+    antiDelete,
+    anti_delete,
+    viewOnceRecovery,
+    view_once_recovery,
   } = req.body;
 
   if (!userId) return res.status(400).json({ error: 'userId is required' });
@@ -423,6 +552,12 @@ app.post('/session/settings', verifySecret, async (req, res) => {
       } catch (_) {}
     }
   }
+  if (antiDelete !== undefined || anti_delete !== undefined) {
+    session.settings.antiDelete = Boolean(antiDelete ?? anti_delete);
+  }
+  if (viewOnceRecovery !== undefined || view_once_recovery !== undefined) {
+    session.settings.viewOnceRecovery = Boolean(viewOnceRecovery ?? view_once_recovery);
+  }
 
   res.json({ ok: true, settings: session.settings });
 });
@@ -443,7 +578,29 @@ app.post('/message/send', verifySecret, async (req, res) => {
     const targetJid = chatId.includes('@') ? chatId : `${chatId}@s.whatsapp.net`;
 
     if (mediaType === 'audio' && mediaUrl) {
-      console.log(`[message/send] sending in-chat audio to ${targetJid}: ${fileName || 'music.mp3'}`);
+      console.log(`[message/send] streaming audio to ${targetJid}: ${fileName || 'music.mp3'}`);
+      
+      // Download audio buffer to avoid Baileys remote streaming timeouts
+      try {
+        const audioFetch = await fetch(mediaUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+          signal: AbortSignal.timeout(90000),
+        });
+        if (audioFetch.ok) {
+          const audioBuffer = Buffer.from(await audioFetch.arrayBuffer());
+          await session.sock.sendMessage(targetJid, {
+            audio: audioBuffer,
+            mimetype: 'audio/mp4',
+            fileName: fileName ? (fileName.endsWith('.mp3') ? fileName : `${fileName}.mp3`) : 'music.mp3',
+            ptt: false,
+          });
+          return res.json({ ok: true, mediaSent: true });
+        }
+      } catch (e) {
+        console.warn('[message/send] buffer fetch failed, falling back to direct URL:', e.message);
+      }
+
+      // Fallback to direct URL
       await session.sock.sendMessage(targetJid, {
         audio: { url: mediaUrl },
         mimetype: 'audio/mp4',
@@ -454,7 +611,7 @@ app.post('/message/send', verifySecret, async (req, res) => {
     }
 
     if (mediaType === 'video' && mediaUrl) {
-      console.log(`[message/send] sending in-chat video to ${targetJid}: ${fileName || 'video.mp4'}`);
+      console.log(`[message/send] sending video to ${targetJid}: ${fileName || 'video.mp4'}`);
       await session.sock.sendMessage(targetJid, {
         video: { url: mediaUrl },
         mimetype: 'video/mp4',
@@ -475,6 +632,7 @@ app.post('/message/send', verifySecret, async (req, res) => {
   }
 });
 
+// LOGOUT
 app.post('/session/logout', verifySecret, async (req, res) => {
   const { userId } = req.body;
   if (!userId) return res.status(400).json({ error: 'userId is required' });
